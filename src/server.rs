@@ -1987,6 +1987,31 @@ impl InnerServer {
         };
 
         *self.login_state.borrow_mut() = Some(login_state);
+
+        let buffer_handle = {
+            let mut server_buffer = self.server_buffer.borrow_mut();
+            self.get_or_create_buffer(&mut server_buffer).clone()
+        };
+        let Ok(buffer) = buffer_handle.upgrade() else {
+            self.print_error("Unable to persist Matrix login device ID");
+            return;
+        };
+
+        let device_id = response
+            .device_id
+            .as_str()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        if buffer
+            .run_command(&format!(
+                "/set matrix-rust.server.{}.device_id \"{}\"",
+                self.server_name, device_id
+            ))
+            .is_err()
+            || buffer.run_command("/save matrix-rust").is_err()
+        {
+            self.print_error("Unable to save Matrix login device ID");
+        }
     }
 
     pub fn receive_restored_login(&self, user_id: OwnedUserId) {
