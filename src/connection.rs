@@ -647,6 +647,57 @@ impl Connection {
         server_name: String,
         server_path: PathBuf,
     ) {
+        // Refresh tokens can be rotated by any authenticated request, including
+        // login/restore follow-up work. Subscribe before the first such request
+        // so the one-time token returned by login cannot be persisted after it
+        // has already been replaced.
+        let mut session_changes = client.subscribe_to_session_changes();
+        let session_client = client.clone();
+        let session_channel = channel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = session_channel.closed() => return,
+                    change = session_changes.recv() => {
+                        match change {
+                            Ok(SessionChange::TokensRefreshed) => {
+                                let Some(tokens) =
+                                    session_client.session_tokens()
+                                else {
+                                    continue;
+                                };
+
+                                if session_channel
+                                    .send(Ok(
+                                        ClientMessage::SessionTokensRefreshed(
+                                            tokens,
+                                        ),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Ok(SessionChange::UnknownToken { .. }) => {}
+                            Err(
+                                tokio::sync::broadcast::error::RecvError::Lagged(
+                                    _,
+                                ),
+                            ) => {
+                                // The current client tokens are authoritative;
+                                // the next refresh notification will persist
+                                // their latest value.
+                            }
+                            Err(
+                                tokio::sync::broadcast::error::RecvError::Closed,
+                            ) => return,
+                        }
+                    }
+                }
+            }
+        });
+
         if !client.matrix_auth().logged_in()
             && !access_token.is_empty()
             && !refresh_token.is_empty()
@@ -881,56 +932,6 @@ impl Connection {
                 }
             }
         }
-
-        // Refresh tokens can be rotated by the homeserver. Persist every
-        // rotated pair on the WeeChat thread so a later restart does not try
-        // the now-invalid token from the original login.
-        let mut session_changes = client.subscribe_to_session_changes();
-        let session_client = client.clone();
-        let session_channel = channel.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = session_channel.closed() => return,
-                    change = session_changes.recv() => {
-                        match change {
-                            Ok(SessionChange::TokensRefreshed) => {
-                                let Some(tokens) =
-                                    session_client.session_tokens()
-                                else {
-                                    continue;
-                                };
-
-                                if session_channel
-                                    .send(Ok(
-                                        ClientMessage::SessionTokensRefreshed(
-                                            tokens,
-                                        ),
-                                    ))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                            Ok(SessionChange::UnknownToken { .. }) => {}
-                            Err(
-                                tokio::sync::broadcast::error::RecvError::Lagged(
-                                    _,
-                                ),
-                            ) => {
-                                // The current client tokens are authoritative;
-                                // the next refresh notification will persist
-                                // their latest value.
-                            }
-                            Err(
-                                tokio::sync::broadcast::error::RecvError::Closed,
-                            ) => return,
-                        }
-                    }
-                }
-            }
-        });
 
         let mut filter_failures = 0;
         let filter = loop {
