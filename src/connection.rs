@@ -21,6 +21,7 @@ use matrix_sdk::{
     deserialized_responses::AmbiguityChange,
     room::{Messages, MessagesOptions, Receipts, Room},
     ruma::{
+        api::error::ErrorKind,
         api::client::{
             device::{
                 delete_device::{self, v3::Response as DeleteDeviceResponse},
@@ -646,7 +647,10 @@ impl Connection {
         server_name: String,
         server_path: PathBuf,
     ) {
-        if !client.matrix_auth().logged_in() && !access_token.is_empty() {
+        if !client.matrix_auth().logged_in()
+            && !access_token.is_empty()
+            && !refresh_token.is_empty()
+        {
             let user_id = match username.parse::<OwnedUserId>() {
                 Ok(user_id) => user_id,
                 Err(error) => {
@@ -686,6 +690,14 @@ impl Connection {
                 let _ = channel
                     .send(Err(format!(
                         "Failed to restore Matrix access-token session: {error}"
+                    )))
+                    .await;
+                return;
+            }
+            if let Err(error) = client.whoami().await {
+                let _ = channel
+                    .send(Err(format!(
+                        "Failed to validate restored Matrix session: {error}"
                     )))
                     .await;
                 return;
@@ -781,6 +793,7 @@ impl Connection {
                         }
                     })
                     .initial_device_display_name("WeeChat-Matrix-rs")
+                    .request_refresh_token()
                     .server_builder(
                         LocalServerBuilder::new().port_range(
                             SSO_CALLBACK_PORT..SSO_CALLBACK_PORT + 1,
@@ -795,7 +808,8 @@ impl Connection {
             } else {
                 let mut builder = matrix_auth
                     .login_username(&username, &password)
-                    .initial_device_display_name("WeeChat-Matrix-rs");
+                    .initial_device_display_name("WeeChat-Matrix-rs")
+                    .request_refresh_token();
 
                 if let Some(device_id) = device_id.as_ref() {
                     builder = builder.device_id(device_id);
@@ -1115,6 +1129,20 @@ impl Connection {
                 Err(err) if channel.is_closed() => {
                     error!("Matrix sync failed during shutdown: {err}");
                     break;
+                }
+                Err(err)
+                    if matches!(
+                        err.client_api_error_kind(),
+                        Some(ErrorKind::UnknownToken { .. })
+                    ) =>
+                {
+                    error!("Matrix sync failed: {err}");
+                    let _ = channel
+                        .send(Err(format!(
+                            "Matrix session is no longer active: {err}"
+                        )))
+                        .await;
+                    return;
                 }
                 Err(err) => {
                     let delay = sync_retry_delay(sync_failures);
