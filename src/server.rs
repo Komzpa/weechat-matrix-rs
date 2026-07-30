@@ -2081,9 +2081,7 @@ impl InnerServer {
                 )
                 .is_err()
         {
-            self.print_error(
-                "Unable to persist refreshed Matrix access token",
-            );
+            self.print_error("Unable to persist refreshed Matrix access token");
             return;
         }
 
