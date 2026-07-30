@@ -826,6 +826,23 @@ impl Connection {
                     {
                         return;
                     }
+
+                    let Some(tokens) = client.session_tokens() else {
+                        let _ = channel
+                            .send(Err(
+                                "Matrix login completed without session tokens"
+                                    .to_owned(),
+                            ))
+                            .await;
+                        return;
+                    };
+                    if channel
+                        .send(Ok(ClientMessage::SessionTokensRefreshed(tokens)))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 Err(e) => {
                     let _ = channel
