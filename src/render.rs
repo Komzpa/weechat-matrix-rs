@@ -106,7 +106,7 @@ impl RenderedEvent {
                     .as_ref()
                     .and_then(|fallback| fallback.sender.clone())
             })
-            .unwrap_or_else(|| event_id.as_str().to_owned());
+            .unwrap_or_else(|| "a message".to_owned());
         let mut tags = self
             .content
             .lines
@@ -1764,7 +1764,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_reply_context_falls_back_to_event_id() {
+    fn inline_reply_context_hides_unknown_event_id() {
         let event_id =
             matrix_sdk::ruma::owned_event_id!("$replyevent:example.org");
         let rendered = RenderedEvent {
@@ -1778,9 +1778,35 @@ mod tests {
         .add_reply_context(&event_id, None, ReplyContext::Inline, None);
 
         assert_eq!(
-            "> $replyevent:example.org: reply body",
+            "> a message: reply body",
             rendered.content.lines[0].message
         );
+        assert!(!rendered.content.lines[0]
+            .message
+            .contains(event_id.as_str()));
+        assert!(rendered.content.lines[0]
+            .tags
+            .contains(&"matrix_reply".to_owned()));
+    }
+
+    #[test]
+    fn full_reply_context_hides_unknown_event_id() {
+        let event_id =
+            matrix_sdk::ruma::owned_event_id!("$replyevent:example.org");
+        let rendered = RenderedEvent {
+            message_timestamp: 0,
+            prefix: "alice\t".to_owned(),
+            content: RenderedContent::new(vec![RenderedLine {
+                tags: vec!["matrix_text".to_owned()],
+                message: "reply body".to_owned(),
+            }]),
+        }
+        .add_reply_context(&event_id, None, ReplyContext::Full, None);
+
+        assert_eq!("Reply to a message", rendered.content.lines[0].message);
+        assert!(!rendered.content.lines[0]
+            .message
+            .contains(event_id.as_str()));
         assert!(rendered.content.lines[0]
             .tags
             .contains(&"matrix_reply".to_owned()));
