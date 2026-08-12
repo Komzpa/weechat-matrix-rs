@@ -3914,6 +3914,13 @@ mod tests {
             "matrix_history_page added=25 exhausted=0"
         );
         assert_eq!(
+            history_page_marker(&HistoryPageResult::Page {
+                added: 0,
+                exhausted: false,
+            }),
+            "matrix_history_page added=0 exhausted=0"
+        );
+        assert_eq!(
             history_page_marker(&HistoryPageResult::Unavailable),
             "matrix_history_page added=0 exhausted=1 state=unavailable"
         );
