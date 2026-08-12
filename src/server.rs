@@ -80,6 +80,7 @@ use matrix_sdk::{
         },
         api::error::ErrorKind,
         events::{
+            direct::{DirectEventContent, DirectUserIdentifier},
             room::{
                 member::RoomMemberEventContent,
                 tombstone::RoomTombstoneEventContent, MediaSource,
@@ -206,6 +207,19 @@ fn tombstone_replacement_room_id(
     event
         .as_original()
         .map(|event| event.content.replacement_room.clone())
+}
+
+fn direct_room_ids_newest_first(
+    content: DirectEventContent,
+    user_id: &UserId,
+) -> Vec<OwnedRoomId> {
+    content
+        .get(<&DirectUserIdentifier>::from(user_id))
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 fn with_entered_runtime_until_final_drop<F>(
@@ -1417,6 +1431,50 @@ impl InnerServer {
             .unwrap_or_else(|| room.clone())
     }
 
+    async fn latest_direct_room_for_user(
+        &self,
+        client: &Client,
+        user_id: &UserId,
+    ) -> Option<RoomHandle> {
+        let direct_rooms = client
+            .account()
+            .account_data::<DirectEventContent>()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|content| content.deserialize().ok())
+            .map(|content| direct_room_ids_newest_first(content, user_id));
+
+        if let Some(room_ids) = direct_rooms {
+            for room_id in room_ids {
+                let Some(room) = client.get_room(&room_id) else {
+                    continue;
+                };
+
+                if !self.rooms.borrow().contains_key(&room_id) {
+                    self.restore_room(room).await;
+                }
+
+                if let Some(room) = self.rooms.borrow().get(&room_id).cloned() {
+                    return Some(self.latest_room_for(&room).await);
+                }
+            }
+        }
+
+        if let Some(room) = client.get_dm_room(user_id) {
+            let room_id = room.room_id().to_owned();
+            if !self.rooms.borrow().contains_key(&room_id) {
+                self.restore_room(room).await;
+            }
+
+            if let Some(room) = self.rooms.borrow().get(&room_id).cloned() {
+                return Some(self.latest_room_for(&room).await);
+            }
+        }
+
+        None
+    }
+
     fn latest_restored_successor_room(
         &self,
         room: &RoomHandle,
@@ -1563,18 +1621,17 @@ impl InnerServer {
         };
 
         let client = connection.client().clone();
-        let target = user_id.clone();
-        let room = connection
-            .spawn(async move {
-                if let Some(room) = client.get_dm_room(&target) {
-                    Ok(room)
-                } else {
-                    client.create_dm(&target).await
-                }
-            })
-            .await;
+        if let Some(room) =
+            self.latest_direct_room_for_user(&client, &user_id).await
+        {
+            return Some(room);
+        }
 
-        let room = match room {
+        let target = user_id.clone();
+        let room = match connection
+            .spawn(async move { client.create_dm(&target).await })
+            .await
+        {
             Ok(room) => room,
             Err(error) => {
                 self.print_error(&format!(
@@ -3093,17 +3150,23 @@ impl InnerServer {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_room_request, device_trust_label, missing_alias_action,
+        create_room_request, device_trust_label,
+        direct_room_ids_newest_first, missing_alias_action,
         room_id_join_servers, room_key_withheld_message,
         secure_set_token_command, with_entered_runtime_until_drop, DeviceTrust,
         InnerServer, MissingAliasAction,
     };
     use matrix_sdk::ruma::{
-        events::room_key::withheld::{
-            RoomKeyWithheldCodeInfo, RoomKeyWithheldSessionData,
+        events::{
+            direct::{DirectEventContent, OwnedDirectUserIdentifier},
+            room_key::withheld::{
+                RoomKeyWithheldCodeInfo, RoomKeyWithheldSessionData,
+            },
         },
         owned_room_id, user_id, OwnedRoomAliasId, OwnedRoomId, OwnedUserId,
+        UserId,
     };
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::{
@@ -3163,6 +3226,29 @@ mod tests {
         assert_eq!(
             secure_set_token_command("matrix_access_token", "syt\n/set x y"),
             None
+        );
+    }
+
+    #[test]
+    fn direct_room_selection_prefers_the_newest_account_data_entry() {
+        let user_id = "@friend:example.org"
+            .parse::<OwnedUserId>()
+            .expect("valid user ID");
+        let old_room = "!old:example.org"
+            .parse::<OwnedRoomId>()
+            .expect("valid room ID");
+        let new_room = "!new:example.org"
+            .parse::<OwnedRoomId>()
+            .expect("valid room ID");
+        let mut direct = BTreeMap::new();
+        direct.insert(
+            OwnedDirectUserIdentifier::from(<&UserId>::from(&user_id)),
+            vec![old_room.clone(), new_room.clone()],
+        );
+
+        assert_eq!(
+            direct_room_ids_newest_first(DirectEventContent(direct), &user_id),
+            vec![new_room, old_room]
         );
     }
 
