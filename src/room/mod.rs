@@ -117,6 +117,12 @@ pub struct RoomHandle {
     inner: MatrixRoom,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MatrixMention {
+    pub(crate) label: String,
+    pub(crate) user_id: OwnedUserId,
+}
+
 pub(super) type SharedRoom = Rc<RefCell<Option<Room>>>;
 
 const SPACE_JOIN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -533,6 +539,119 @@ fn make_text_message_content(
     }
 
     content
+}
+
+fn html_escape_text(value: &str) -> String {
+    let mut escaped = String::new();
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn mention_continues_identifier(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '-' | ':' | '.')
+}
+
+fn find_complete_mention(
+    body: &str,
+    label: &str,
+    start_at: usize,
+) -> Option<std::ops::Range<usize>> {
+    if label.is_empty() || start_at > body.len() {
+        return None;
+    }
+
+    body[start_at..]
+        .match_indices(label)
+        .map(|(relative_start, matched)| {
+            let start = start_at + relative_start;
+            let end = start + matched.len();
+            start..end
+        })
+        .find(|range| {
+            let before = body[..range.start].chars().next_back();
+            let after = body[range.end..].chars().next();
+
+            before.is_none_or(|character| {
+                !mention_continues_identifier(character) && character != '@'
+            }) && after.is_none_or(|character| {
+                !mention_continues_identifier(character)
+            })
+        })
+}
+
+fn mention_html_body(body: &str, mentions: &[MatrixMention]) -> Option<String> {
+    let mut html = String::new();
+    let mut cursor = 0;
+    let mut linked_any = false;
+
+    while cursor < body.len() {
+        let next = mentions
+            .iter()
+            .filter_map(|mention| {
+                find_complete_mention(body, &mention.label, cursor)
+                    .map(|range| (range, mention))
+            })
+            .min_by(
+                |(left_range, left_mention), (right_range, right_mention)| {
+                    left_range.start.cmp(&right_range.start).then_with(|| {
+                        right_mention.label.len().cmp(&left_mention.label.len())
+                    })
+                },
+            );
+
+        let Some((range, mention)) = next else {
+            html.push_str(&html_escape_text(&body[cursor..]));
+            break;
+        };
+
+        html.push_str(&html_escape_text(&body[cursor..range.start]));
+        html.push_str("<a href=\"https://matrix.to/#/");
+        html.push_str(&html_escape_text(mention.user_id.as_str()));
+        html.push_str("\">");
+        html.push_str(&html_escape_text(&body[range.clone()]));
+        html.push_str("</a>");
+        cursor = range.end;
+        linked_any = true;
+    }
+
+    linked_any.then_some(html)
+}
+
+fn make_mentioned_text_message_content(
+    input: String,
+    markdown: bool,
+    thread_root: Option<OwnedEventId>,
+    latest_thread_event: Option<OwnedEventId>,
+    mentions: Vec<MatrixMention>,
+) -> RoomMessageEventContent {
+    let mut content = make_text_message_content(
+        input.clone(),
+        markdown,
+        thread_root,
+        latest_thread_event,
+    );
+
+    if let Some(html_body) = mention_html_body(&input, &mentions) {
+        content.msgtype =
+            MessageType::Text(TextMessageEventContent::html(input, html_body));
+    }
+
+    with_mentions(
+        content,
+        mentions
+            .into_iter()
+            .map(|mention| mention.user_id)
+            .collect(),
+    )
 }
 
 fn make_emote_message_content(
@@ -1093,11 +1212,16 @@ impl MatrixRoom {
         &self,
         buffer: &Buffer,
         input: String,
-        mentioned_user_ids: Vec<OwnedUserId>,
+        mentions: Vec<MatrixMention>,
     ) -> RoomMessageEventContent {
+        let mut content = self.text_message_content(buffer, input.clone());
+        if let Some(html_body) = mention_html_body(&input, &mentions) {
+            content.msgtype =
+                MessageType::Text(TextMessageEventContent::html(input, html_body));
+        }
         with_mentions(
-            self.text_message_content(buffer, input),
-            mentioned_user_ids,
+            content,
+            mentions.into_iter().map(|mention| mention.user_id).collect(),
         )
     }
 
@@ -3808,6 +3932,51 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(json["m.mentions"]["user_ids"][0], "@ada:example.org");
+    }
+
+    #[test]
+    fn accepted_mentions_become_matrix_html_links() {
+        let user_id = UserId::parse("@ada:example.org").unwrap();
+        let content = make_mentioned_text_message_content(
+            "hello @Ada <3".to_owned(),
+            false,
+            None,
+            None,
+            vec![MatrixMention {
+                label: "@Ada".to_owned(),
+                user_id,
+            }],
+        );
+        let json = serde_json::to_value(content).unwrap();
+
+        assert_eq!(json["body"], "hello @Ada <3");
+        assert_eq!(json["format"], "org.matrix.custom.html");
+        assert_eq!(
+            json["formatted_body"],
+            "hello <a href=\"https://matrix.to/#/@ada:example.org\">@Ada</a> &lt;3"
+        );
+        assert_eq!(json["m.mentions"]["user_ids"][0], "@ada:example.org");
+    }
+
+    #[test]
+    fn accepted_mention_html_uses_complete_labels_only() {
+        let user_id = UserId::parse("@ada:example.org").unwrap();
+        let content = make_mentioned_text_message_content(
+            "hello @Adam then @Ada".to_owned(),
+            false,
+            None,
+            None,
+            vec![MatrixMention {
+                label: "@Ada".to_owned(),
+                user_id,
+            }],
+        );
+        let json = serde_json::to_value(content).unwrap();
+
+        assert_eq!(
+            json["formatted_body"],
+            "hello @Adam then <a href=\"https://matrix.to/#/@ada:example.org\">@Ada</a>"
+        );
     }
 
     #[test]
