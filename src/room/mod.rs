@@ -53,7 +53,8 @@ use url::Url;
 use matrix_sdk::{
     async_trait,
     attachment::{
-        AttachmentConfig, AttachmentInfo, BaseFileInfo, BaseImageInfo,
+        AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo,
+        BaseImageInfo, BaseVideoInfo,
     },
     deserialized_responses::AmbiguityChange,
     room::{
@@ -688,6 +689,38 @@ pub(crate) fn thread_root_from_buffer(buffer: &Buffer) -> Option<OwnedEventId> {
     buffer
         .get_localvar("thread_root")
         .and_then(|thread_root| EventId::parse(thread_root.as_ref()).ok())
+}
+
+/// The `info` matching the msgtype matrix-sdk derives from the MIME type.
+/// The SDK discards facts carried in a different variant, so a video sent
+/// with file info would lose even its size. Duration and frame size come from
+/// an MP4 or QuickTime header when present and are otherwise omitted.
+fn attachment_info(content_type: &mime::Mime, data: &[u8]) -> AttachmentInfo {
+    let size = UInt::new(data.len() as u64);
+    let facts = || crate::media_facts::facts(data);
+    let duration = |ms: Option<u64>| ms.map(std::time::Duration::from_millis);
+    match content_type.type_() {
+        mime::IMAGE => AttachmentInfo::Image(BaseImageInfo {
+            size,
+            ..Default::default()
+        }),
+        mime::VIDEO => {
+            let facts = facts();
+            AttachmentInfo::Video(BaseVideoInfo {
+                size,
+                duration: duration(facts.duration_ms),
+                width: facts.width.map(UInt::from),
+                height: facts.height.map(UInt::from),
+                ..Default::default()
+            })
+        }
+        mime::AUDIO => AttachmentInfo::Audio(BaseAudioInfo {
+            size,
+            duration: duration(facts().duration_ms),
+            ..Default::default()
+        }),
+        _ => AttachmentInfo::File(BaseFileInfo { size }),
+    }
 }
 
 fn attachment_config(
@@ -2841,8 +2874,7 @@ impl MatrixRoom {
         };
 
         let content_type = mime_guess::from_path(&path).first_or_octet_stream();
-        let size = UInt::new(data.len() as u64);
-        let info = AttachmentInfo::File(BaseFileInfo { size });
+        let info = attachment_info(&content_type, &data);
         if let Err(error) = self
             .send_attachment_routed(
                 filename,
@@ -2867,15 +2899,7 @@ impl MatrixRoom {
         data: Vec<u8>,
         thread_root: Option<OwnedEventId>,
     ) {
-        let size = UInt::new(data.len() as u64);
-        let info = if content_type.type_() == mime::IMAGE {
-            AttachmentInfo::Image(BaseImageInfo {
-                size,
-                ..Default::default()
-            })
-        } else {
-            AttachmentInfo::File(BaseFileInfo { size })
-        };
+        let info = attachment_info(&content_type, &data);
         if let Err(error) = self
             .send_attachment_routed(
                 filename,
@@ -4136,6 +4160,45 @@ mod tests {
             "Ada, Grace",
             typing_notice_text(&["Ada".to_owned(), "Grace".to_owned()])
         );
+    }
+
+    #[test]
+    fn video_attachment_info_carries_size_duration_and_frame() {
+        use crate::media_facts::tests::{mp4, trak, video_mp4};
+        use matrix_sdk::ruma::events::room::message::{AudioInfo, VideoInfo};
+        use std::time::Duration;
+
+        let info_for = |mime: &str, data: &[u8]| {
+            attachment_info(&mime.parse().unwrap(), data)
+        };
+
+        let data = video_mp4();
+        let info = VideoInfo::from(info_for("video/mp4", &data));
+        assert_eq!(info.size, UInt::new(data.len() as u64));
+        assert_eq!(info.duration, Some(Duration::from_millis(12_500)));
+        assert_eq!(info.width, Some(UInt::from(720u32)));
+        assert_eq!(info.height, Some(UInt::from(1280u32)));
+
+        // A WebM has no MP4 header: the size stays, the rest is omitted.
+        let webm = [0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0];
+        let info = VideoInfo::from(info_for("video/webm", &webm));
+        assert_eq!(info.size, UInt::new(8));
+        assert_eq!(info.duration, None);
+        assert_eq!((info.width, info.height), (None, None));
+
+        let audio = mp4(b"M4A ", 3, &[trak(b"soun", None)]);
+        let info = AudioInfo::from(info_for("audio/mp4", &audio));
+        assert_eq!(info.size, UInt::new(audio.len() as u64));
+        assert_eq!(info.duration, Some(Duration::from_millis(3_500)));
+
+        assert!(matches!(
+            info_for("application/octet-stream", b"data"),
+            AttachmentInfo::File(BaseFileInfo { size: Some(_) })
+        ));
+        assert!(matches!(
+            info_for("image/png", b"png"),
+            AttachmentInfo::Image(_)
+        ));
     }
 
     #[test]

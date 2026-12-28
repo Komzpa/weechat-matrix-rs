@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use url::Url;
 
@@ -24,21 +26,22 @@ use matrix_sdk::{
                 encrypted::RoomEncryptedEventContent,
                 member::{MembershipChange, RoomMemberEventContent},
                 message::{
-                    AudioMessageEventContent, EmoteMessageEventContent,
+                    AudioInfo, AudioMessageEventContent,
+                    EmoteMessageEventContent, FileInfo,
                     FileMessageEventContent, ImageMessageEventContent,
                     KeyVerificationRequestEventContent,
                     LocationMessageEventContent, MessageFormat,
                     NoticeMessageEventContent, RedactedRoomMessageEventContent,
                     ServerNoticeMessageEventContent, TextMessageEventContent,
-                    VideoMessageEventContent,
+                    VideoInfo, VideoMessageEventContent,
                 },
                 EncryptedFile, EncryptedFileHash, EncryptedFileHashAlgorithm,
-                EncryptedFileInfo, MediaSource,
+                EncryptedFileInfo, ImageInfo, MediaSource,
             },
             OriginalSyncStateEvent, RedactedSyncMessageLikeEvent,
         },
         uint, EventId, MilliSecondsSinceUnixEpoch, MxcUri, OwnedUserId,
-        TransactionId, UserId,
+        TransactionId, UInt, UserId,
     },
 };
 use ruma_html::{
@@ -586,7 +589,106 @@ fn media_tags<C: HasUrlOrFile>(content: &C) -> Vec<String> {
         ));
     }
 
+    tags.extend(content.info_tags());
     tags
+}
+
+/// Optional `info` facts a client can show without downloading the media.
+/// Each tag is present only when the sender supplied the fact.
+#[derive(Default)]
+struct MediaInfoFacts<'a> {
+    mime: Option<&'a str>,
+    size: Option<UInt>,
+    duration: Option<Duration>,
+    width: Option<UInt>,
+    height: Option<UInt>,
+    thumbnail: Option<&'a MediaSource>,
+}
+
+impl MediaInfoFacts<'_> {
+    fn tags(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        if let Some(mime) = self.mime.filter(|mime| {
+            !mime.is_empty() && !mime.contains(|c: char| c.is_whitespace())
+        }) {
+            tags.push(format!(
+                "matrix_media_mime_{}",
+                URL_SAFE_NO_PAD.encode(mime)
+            ));
+        }
+        if let Some(size) = self.size {
+            tags.push(format!("matrix_media_size_{size}"));
+        }
+        if let Some(duration) = self.duration {
+            tags.push(format!(
+                "matrix_media_duration_{}",
+                duration.as_millis()
+            ));
+        }
+        if let (Some(width), Some(height)) = (self.width, self.height) {
+            tags.push(format!("matrix_media_w_{width}"));
+            tags.push(format!("matrix_media_h_{height}"));
+        }
+        if let Some(MediaSource::Plain(uri)) = self.thumbnail {
+            tags.push(format!(
+                "matrix_media_thumbnail_uri_{}",
+                URL_SAFE_NO_PAD.encode(uri.as_str())
+            ));
+        }
+        tags
+    }
+}
+
+trait InfoFacts {
+    fn facts(&self) -> MediaInfoFacts<'_>;
+}
+
+impl InfoFacts for ImageInfo {
+    fn facts(&self) -> MediaInfoFacts<'_> {
+        MediaInfoFacts {
+            mime: self.mimetype.as_deref(),
+            size: self.size,
+            width: self.width,
+            height: self.height,
+            thumbnail: self.thumbnail_source.as_ref(),
+            ..Default::default()
+        }
+    }
+}
+
+impl InfoFacts for VideoInfo {
+    fn facts(&self) -> MediaInfoFacts<'_> {
+        MediaInfoFacts {
+            mime: self.mimetype.as_deref(),
+            size: self.size,
+            duration: self.duration,
+            width: self.width,
+            height: self.height,
+            thumbnail: self.thumbnail_source.as_ref(),
+        }
+    }
+}
+
+impl InfoFacts for AudioInfo {
+    fn facts(&self) -> MediaInfoFacts<'_> {
+        MediaInfoFacts {
+            mime: self.mimetype.as_deref(),
+            size: self.size,
+            duration: self.duration,
+            ..Default::default()
+        }
+    }
+}
+
+impl InfoFacts for FileInfo {
+    fn facts(&self) -> MediaInfoFacts<'_> {
+        MediaInfoFacts {
+            mime: self.mimetype.as_deref(),
+            size: self.size,
+            thumbnail: self.thumbnail_source.as_ref(),
+            ..Default::default()
+        }
+    }
 }
 
 impl<C: HasUrlOrFile> Render for C {
@@ -1406,6 +1508,8 @@ pub trait HasUrlOrFile {
 
     fn media_kind(&self) -> &'static str;
 
+    fn info_tags(&self) -> Vec<String>;
+
     #[inline]
     fn resolve_url(&self) -> &MxcUri {
         match self.source() {
@@ -1434,6 +1538,13 @@ macro_rules! has_url_or_file {
 
             fn source(&self) -> &MediaSource {
                 &self.source
+            }
+
+            fn info_tags(&self) -> Vec<String> {
+                self.info
+                    .as_deref()
+                    .map(|info| info.facts().tags())
+                    .unwrap_or_default()
             }
 
             fn encrypted_file(&self) -> Option<&EncryptedFile> {
@@ -1709,6 +1820,50 @@ mod tests {
             ],
             content.tags()
         );
+    }
+
+    #[test]
+    fn video_info_exposes_optional_media_fact_tags() {
+        let mut content = VideoMessageEventContent::plain(
+            "clip.mp4".to_owned(),
+            OwnedMxcUri::from("mxc://matrix.org/clip"),
+        );
+        let mut info = VideoInfo::new();
+        info.mimetype = Some("video/mp4".to_owned());
+        info.size = UInt::new(10_485_760);
+        info.duration = Some(Duration::from_millis(75_400));
+        info.width = UInt::new(720);
+        info.height = UInt::new(1280);
+        info.thumbnail_source = Some(MediaSource::Plain(OwnedMxcUri::from(
+            "mxc://matrix.org/thumb",
+        )));
+        content.info = Some(Box::new(info));
+
+        assert_eq!(
+            vec![
+                "matrix_media",
+                "matrix_media_kind_video",
+                "matrix_media_name_Y2xpcC5tcDQ",
+                "matrix_media_uri_bXhjOi8vbWF0cml4Lm9yZy9jbGlw",
+                "matrix_media_mime_dmlkZW8vbXA0",
+                "matrix_media_size_10485760",
+                "matrix_media_duration_75400",
+                "matrix_media_w_720",
+                "matrix_media_h_1280",
+                "matrix_media_thumbnail_uri_bXhjOi8vbWF0cml4Lm9yZy90aHVtYg",
+            ],
+            content.tags()
+        );
+    }
+
+    #[test]
+    fn file_info_without_facts_adds_no_tags() {
+        let mut content = FileMessageEventContent::plain(
+            "notes.pdf".to_owned(),
+            OwnedMxcUri::from("mxc://matrix.org/notes"),
+        );
+        content.info = Some(Box::new(FileInfo::new()));
+        assert_eq!(4, content.tags().len());
     }
 
     #[test]
